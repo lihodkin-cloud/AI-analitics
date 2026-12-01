@@ -30,7 +30,7 @@ const Commodity = (() => {
   }
 
   function calculate(input) {
-    const { date, tasks, orders, prices, matches, kits, past, kitHistory = {}, pressInPieces = [] } = input;
+    const { date, tasks, orders, prices, matches, kits, past, kitHistory = {}, pressInPieces = [], preliminary = false } = input;
     const issues = [];
     const reportIssue = (code, order, product, detail, quantity = '') =>
       issues.push({ code, order, product, detail, quantity });
@@ -61,6 +61,7 @@ const Commodity = (() => {
       const serial = row[1];
       if (!Number.isInteger(serial) || serial > date.serial) continue;
       const current = serial === date.serial;
+      if (current && preliminary && [2, '2'].includes(row[2])) continue;
       if (current) taskRows++;
       const order = clean(row[6]);
       const product = clean(row[8]);
