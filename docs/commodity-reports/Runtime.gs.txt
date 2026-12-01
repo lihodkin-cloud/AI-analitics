@@ -1,7 +1,19 @@
 function commodityDailyFinal() {
   const today = Commodity.day(commodityToday_());
   const yesterday = new Date((today.serial - 25570) * 86400000).toISOString().slice(0, 10);
-  return commodityExecute_(yesterday);
+  let preparationError;
+  try {
+    commodityExecute_(today.iso, true);
+  } catch (error) {
+    preparationError = error;
+  }
+  const result = commodityExecute_(yesterday);
+  if (preparationError) throw preparationError;
+  return result;
+}
+
+function commodityPrepareCurrentMonth() {
+  return commodityExecute_(commodityToday_(), true);
 }
 
 function commodityManualFinal() {
@@ -13,7 +25,7 @@ function commodityToday_() {
   return Utilities.formatDate(new Date(), 'Europe/Kyiv', 'yyyy-MM-dd');
 }
 
-function commodityExecute_(iso) {
+function commodityExecute_(iso, prepare = false) {
   const runId = Utilities.getUuid();
   const log = (event, details) => console.log({ message: event, runId, date: iso, ...details });
   const properties = PropertiesService.getScriptProperties();
@@ -30,13 +42,22 @@ function commodityExecute_(iso) {
         (config.mode !== 'preview' && config.mode !== 'apply')) Commodity.fail('INVALID_CONFIG');
     config.apply = config.mode === 'apply';
     if (config.apply && !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(config.adminEmail || '')) Commodity.fail('ADMIN_EMAIL_REQUIRED');
-    if (date.serial >= Commodity.day(commodityToday_()).serial) Commodity.fail('FINAL_DATE_NOT_CLOSED');
+    if (!prepare && date.serial >= Commodity.day(commodityToday_()).serial) Commodity.fail('FINAL_DATE_NOT_CLOSED');
     const report = commodityReport_();
+    const month = commodityMonth_();
     const io = {
       log,
       pause: Utilities.sleep,
       today: commodityToday_,
       findMonth: commodityFindMonth_,
+      findFile: commodityFindNamedFile_,
+      isPrepared: (id, stamp) => month.ready(Drive.Files.get(id, {
+        fields: 'id,appProperties', supportsAllDrives: true
+      }), stamp),
+      copyFile: (id, folder, name, appProperties) => Drive.Files.copy({ name, parents: [folder], appProperties }, id, {
+        fields: 'id,name,appProperties', supportsAllDrives: true
+      }),
+      publishFile: (id, name, appProperties) => Drive.Files.update({ name, appProperties }, id, null, { supportsAllDrives: true }),
       hash: value => Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,
         JSON.stringify(value), Utilities.Charset.UTF_8)),
       newSheetId: sheets => {
@@ -47,7 +68,7 @@ function commodityExecute_(iso) {
       },
       metadata: id => {
         const response = Sheets.Spreadsheets.get(id, {
-          fields: 'sheets(properties(sheetId,title,index,gridProperties(rowCount)),developerMetadata(metadataId,metadataKey,metadataValue,location))'
+          fields: 'sheets(properties(sheetId,title,index,hidden,gridProperties(rowCount)),developerMetadata(metadataId,metadataKey,metadataValue,location))'
         });
         const sheets = response.sheets || [];
         return {
@@ -61,9 +82,9 @@ function commodityExecute_(iso) {
       }).valueRanges.map(range => range.values || []),
       write: (id, requests) => Sheets.Spreadsheets.batchUpdate({ requests }, id)
     };
-    const result = commodityAttempts_(() => report.run(date, config, io), log, Utilities.sleep);
+    const result = commodityAttempts_(() => prepare ? month.prepare(date, config, io) : report.run(date, config, io), log, Utilities.sleep);
     log(result.status, { code: result.code, positions: result.positions, quantity: result.quantity,
-      uah: result.uah, sheetId: result.sheetId, changed: result.changed });
+      uah: result.uah, sheetId: result.sheetId, fileId: result.fileId, changed: result.changed });
     if (result.status === 'BLOCKED') Commodity.fail(result.code, result.detail);
     return result;
   } catch (error) {
@@ -105,20 +126,24 @@ function commodityAttempts_(action, log, sleep) {
 }
 
 function commodityFindMonth_(folder, title) {
-  const ids = [];
+  return commodityFindNamedFile_(folder, title)?.id;
+}
+
+function commodityFindNamedFile_(folder, title) {
+  const files = [];
   let pageToken;
   do {
     const page = Drive.Files.list({
       q: "'" + folder + "' in parents and name = '" + title + "' and trashed = false and mimeType = 'application/vnd.google-apps.spreadsheet'",
-      fields: 'incompleteSearch,nextPageToken,files(id)',
+      fields: 'incompleteSearch,nextPageToken,files(id,name,appProperties)',
       includeItemsFromAllDrives: true,
       supportsAllDrives: true,
       pageToken
     });
     if (page.incompleteSearch) Commodity.fail('MONTH_SEARCH_INCOMPLETE', title);
-    for (const file of page.files || []) ids.push(file.id);
-    if (ids.length > 1) Commodity.fail('MONTH_AMBIGUOUS', title);
+    files.push(...(page.files || []));
+    if (files.length > 1) Commodity.fail('MONTH_AMBIGUOUS', title);
     pageToken = page.nextPageToken;
   } while (pageToken);
-  return ids[0];
+  return files[0];
 }
