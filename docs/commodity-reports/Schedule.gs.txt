@@ -1,0 +1,39 @@
+function commoditySchedulePhase_(hhmm) {
+  if (hhmm >= 1800 && hhmm <= 2359) return 'preliminary';
+  if (hhmm >= 830 && hhmm < 1800) return 'final';
+  return null;
+}
+
+function commodityScheduledTick() {
+  const properties = PropertiesService.getScriptProperties();
+  if (properties.getProperty('COMMODITY_CUTOVER_ARMED') !== 'true') return;
+  const now = new Date();
+  const phase = commoditySchedulePhase_(Number(Utilities.formatDate(now, 'Europe/Kyiv', 'HHmm')));
+  if (!phase) return;
+  const runDay = Utilities.formatDate(now, 'Europe/Kyiv', 'yyyy-MM-dd');
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(500)) return;
+  try {
+    const key = 'COMMODITY_SCHEDULE_' + phase.toUpperCase();
+    const previous = JSON.parse(properties.getProperty(key) || '{}');
+    const state = previous.day === runDay ? previous : { day: runDay, attempts: 0, done: false };
+    if (state.done || state.attempts >= 3) return;
+    properties.setProperty(key, JSON.stringify({ ...state, attempts: ++state.attempts }));
+    const result = phase === 'final' ? commodityDailyFinal() : commodityDailyPreliminary();
+    if (!['VERIFIED', 'NO_OUTPUT', 'FINAL_ALREADY_PRESENT'].includes(result.status)) Commodity.fail('SCHEDULE_UNVERIFIED');
+    properties.setProperty(key, JSON.stringify({ ...state, done: true, result: result.status }));
+    return result;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function commodityInstallSchedule() {
+  const matches = ScriptApp.getProjectTriggers().filter(trigger => trigger.getHandlerFunction() === 'commodityScheduledTick');
+  if (matches.length > 1) Commodity.fail('SCHEDULE_TRIGGER_CONFLICT');
+  if (matches.length === 1) return { status: 'TRIGGER_EXISTS', id: matches[0].getUniqueId() };
+  const trigger = ScriptApp.newTrigger('commodityScheduledTick').timeBased().everyMinutes(10).create();
+  const result = { status: 'TRIGGER_INSTALLED', id: trigger.getUniqueId() };
+  console.log(result);
+  return result;
+}
