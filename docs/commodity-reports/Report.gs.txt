@@ -50,15 +50,22 @@ function commodityReport_() {
     const owners = meta.markers.filter(marker => existing && marker.location.sheetId === existing.sheetId);
     if (owners.length > 1) fail('REPORT_OWNERSHIP_CONFLICT');
     const [owner] = owners;
+    const preliminary = Boolean(config.preliminary);
+    const ownership = owner?.metadataValue;
+    const wasPreliminary = ownership?.startsWith('preliminary:');
+    const ownerDigest = wasPreliminary ? ownership.slice('preliminary:'.length) : ownership;
     io.log('SOURCE_READ', { date: date.iso, tasks: source[0].length - 1, orders: source[1].length - 1 });
     try {
+      if (owner && ownerDigest !== io.hash(snapshot(grid))) fail('REPORT_MANUAL_EDIT');
+      if (preliminary && owner && !wasPreliminary) return { status: 'FINAL_ALREADY_PRESENT', sheetId: existing.sheetId };
       const hasMarked = source[1].slice(1).some(row => clean(row[2]).toLowerCase() === 'к');
       const kitHistory = hasMarked && config.kitHistory?.[date.month] || {};
       const history = Object.keys(kitHistory).length && historySheets.length ?
         io.read(target, historySheets.map(sheet => sheetRange(sheet.title, 'B5:E41'))) : [];
       const { past, laterKits } = readKitHistory(history, historySheets, kitCatalog(kits), date, kitHistory);
-      const result = calculate({ date, tasks: source[0], orders: source[1], prices, matches, kits, past, kitHistory,
-        pressInPieces: config.pressInPieces, laterKits });
+      const calculation = { date, tasks: source[0], orders: source[1], prices, matches, kits, past, kitHistory,
+        pressInPieces: config.pressInPieces, laterKits };
+      const result = calculate({ ...calculation, preliminary });
       if (result.issues.length) {
         recordIssues(result.issues, logRows, log, date, config, target, io);
         return { status: 'BLOCKED', code: 'DATA_ISSUES', issues: result.issues };
@@ -69,7 +76,20 @@ function commodityReport_() {
           date.month !== currentMonth && date.iso !== lastClosedDay) fail('KIT_BACKFILL_REVIEW');
       if (result.taskRows === 0 && !config.closedDates?.includes(date.iso)) fail('SOURCE_DATE_MISSING');
       if (!existing && result.rows.length === 0) return { status: 'NO_OUTPUT' };
-      const layout = planRows(result.rows, grid, existing, owner, date, io.hash);
+      let layout;
+      let adopted = false;
+      try {
+        layout = planRows(result.rows, grid, existing, Boolean(owner), date);
+      } catch (error) {
+        if (preliminary || owner || error.code !== 'REPORT_LEGACY_CONFLICT') throw error;
+        const earlier = calculate({ ...calculation, preliminary: true });
+        if (earlier.issues.length) throw error;
+        const earlierLayout = planRows(earlier.rows, grid, existing, false, date);
+        const [actual] = io.read(target, [sheetRange(date.tab, 'A1:M44')]);
+        verify(actual, plannedInputs(date, earlierLayout), earlierLayout, io.hash);
+        adopted = true;
+        layout = planRows(result.rows, grid, existing, true, date);
+      }
       const requests = customerUpdates(customers, result.rows, helper);
       const sheetId = existing ? existing.sheetId : io.newSheetId(meta.sheets);
       for (const row of layout) validateFormulas(row, grid, base);
@@ -85,16 +105,16 @@ function commodityReport_() {
         requests.unshift({ duplicateSheet: { sourceSheetId: template.sheetId, newSheetId: sheetId, newSheetName: date.tab, insertSheetIndex: index } });
       }
       if (cell(grid, 2, 4) !== date.serial) requests.push(update(sheetId, 2, 4, [date.serial]));
-      const expected = new Map(layout.map(row => [row.number, [sheetsId(row.order), row.product, row.quantity]]));
-      const after = [date.serial, slots.map(number => expected.get(number) || ['', '', ''])];
+      const after = plannedInputs(date, layout);
+      if (preliminary && existing && !owner && io.hash(snapshot(grid)) !== io.hash(after)) fail('REPORT_LEGACY_CONFLICT');
       for (const number of slots) {
         for (const [index, column] of inputColumns.entries()) {
           const value = after[1][slots.indexOf(number)][index];
           if (cell(grid, number, column) !== value) requests.push(update(sheetId, number, column, [value]));
         }
       }
-      const digest = io.hash(after);
-      if (!existing) {
+      const digest = (preliminary ? 'preliminary:' : '') + io.hash(after);
+      if (!existing || adopted) {
         requests.push({ createDeveloperMetadata: { developerMetadata: {
           metadataKey, metadataValue: digest, location: { sheetId }, visibility: 'DOCUMENT'
         } } });
@@ -152,9 +172,13 @@ function commodityReport_() {
     return { past, laterKits };
   }
 
-  function planRows(rows, grid, existing, owner, date, hash) {
+  function plannedInputs(date, layout) {
+    const expected = new Map(layout.map(row => [row.number, [sheetsId(row.order), row.product, row.quantity]]));
+    return [date.serial, slots.map(number => expected.get(number) || ['', '', ''])];
+  }
+
+  function planRows(rows, grid, existing, managed, date) {
     if (existing && cell(grid, 2, 4) !== date.serial) fail('REPORT_DATE_CONFLICT');
-    if (owner && owner.metadataValue !== hash(snapshot(grid))) fail('REPORT_MANUAL_EDIT');
     const remaining = new Map(rows.map(row => [key(row.order, row.product), row]));
     const used = new Set();
     const layout = [];
@@ -166,10 +190,10 @@ function commodityReport_() {
         const pair = key(order, product);
         const row = remaining.get(pair);
         if (!row || row.section !== section) {
-          if (!owner) fail('REPORT_LEGACY_CONFLICT', String(number));
+          if (!managed) fail('REPORT_LEGACY_CONFLICT', String(number));
           continue;
         }
-        if (!owner && (row.quantity !== quantity || order !== sheetsId(row.order) || product !== row.product)) {
+        if (!managed && (row.quantity !== quantity || order !== sheetsId(row.order) || product !== row.product)) {
           fail('REPORT_LEGACY_CONFLICT', String(number));
         }
         layout.push({ ...row, number });
@@ -244,7 +268,7 @@ function commodityReport_() {
       known.add(token);
       const today = day(io.today()).serial;
       entries.push([date.serial, issue.order || '', issue.product || '', issue.code, issue.detail || '',
-        issue.quantity ?? '', 'Остаточний', 'Відкрито', '', today, today, token,
+        issue.quantity ?? '', config.preliminary ? 'Попередній' : 'Остаточний', 'Відкрито', '', today, today, token,
         'https://docs.google.com/spreadsheets/d/' + config.sourceId + '/edit']);
     }
     if (entries.length) io.write(target, [{ appendCells: {
