@@ -1,0 +1,265 @@
+function commodityReport_() {
+  const { blank, calculate, clean, day, fail, headers, isError, key, kitCatalog } = Commodity;
+  const templateName = 'шаблон аркуша звіту';
+  const helperName = 'AI_КЛІЄНТИ_ЗАМОВЛЕНЬ';
+  const matchName = 'AI_ПОГОДЖЕНІ_ВІДПОВІДНОСТІ';
+  const metadataKey = 'gkd.commodity.final.v1';
+  const sections = [
+    Array.from({ length: 20 }, (_, index) => index + 5),
+    Array.from({ length: 10 }, (_, index) => index + 32)
+  ];
+  const slots = sections.flat();
+  const inputColumns = [1, 3, 4];
+  const checkedColumns = [2, 5, 6, 7, 8];
+  const logHeader = ['Дата звіту', '№ замовлення', 'Виріб (ГКД)', 'Тип невідповідності', 'Опис і пропозиція',
+    'К-сть, шт.', 'Етап', 'Статус', 'Коментар оператора', 'Виявлено', 'Остання перевірка', 'Ключ', 'Джерело'];
+  const cell = (grid, number, column) => grid[number - 1]?.[column] ?? '';
+  const sheetRange = (name, range) => "'" + name.replace(/'/g, "''") + "'!" + range;
+  const snapshot = grid => [cell(grid, 2, 4), slots.map(number => inputColumns.map(column => cell(grid, number, column)))];
+  const compact = grid => [[2, 4], ...slots.flatMap(number => inputColumns.map(column => [number, column]))]
+    .map(([number, column]) => cell(grid, number, column));
+  const sheetsId = value => /^\d+$/.test(value) && String(Number(value)) === value && Number.isSafeInteger(Number(value)) ? Number(value) : value;
+
+  function run(date, config, io) {
+    const target = io.findMonth(config.folderId, date.title);
+    if (!target) fail('MONTH_MISSING', date.title);
+    if (config.apply && (config.reportIds?.[date.month] !== target || target === config.sourceId)) {
+      fail('MONTH_NOT_APPROVED', date.title);
+    }
+    const meta = io.metadata(target);
+    const named = name => meta.sheets.find(sheet => sheet.title === name);
+    const template = named(templateName);
+    const existing = named(date.tab);
+    const helper = named(helperName);
+    const log = named('LOG');
+    if (!template || !helper || !log || !named('ціни') || !named('Комплекти') || !named(matchName)) fail('REPORT_SCHEMA');
+    const dateSheets = meta.sheets.filter(sheet => /^\d\d\.\d\d$/.test(sheet.title));
+    if (dateSheets.some(sheet => {
+      try { return day(date.month + '-' + sheet.title.slice(0, 2)).tab !== sheet.title; }
+      catch { return true; }
+    })) fail('REPORT_MONTH_LAYOUT');
+    const historySheets = dateSheets.filter(sheet => sheet.title !== date.tab);
+    const source = io.read(config.sourceId, ["'Завдання'!A3:P", "'Замовлення'!A3:AC"]);
+    const [prices, matches, kits, customers, logRows] = io.read(target, [
+      "'ціни'!A1:D", sheetRange(matchName, 'A1:D'), "'Комплекти'!A1:C", sheetRange(helperName, 'A1:B1500'), "'LOG'!A1:M"
+    ]);
+    const [base, grid = base] = io.read(target, [
+      sheetRange(template.title, 'A1:M44'), ...(existing ? [sheetRange(existing.title, 'A1:M44')] : [])
+    ], 'FORMULA');
+    const owners = meta.markers.filter(marker => existing && marker.location.sheetId === existing.sheetId);
+    if (owners.length > 1) fail('REPORT_OWNERSHIP_CONFLICT');
+    const [owner] = owners;
+    io.log('SOURCE_READ', { date: date.iso, tasks: source[0].length - 1, orders: source[1].length - 1 });
+    try {
+      const hasMarked = source[1].slice(1).some(row => clean(row[2]).toLowerCase() === 'к');
+      const kitHistory = hasMarked && config.kitHistory?.[date.month] || {};
+      const history = Object.keys(kitHistory).length && historySheets.length ?
+        io.read(target, historySheets.map(sheet => sheetRange(sheet.title, 'B5:E41'))) : [];
+      const { past, laterKits } = readKitHistory(history, historySheets, kitCatalog(kits), date, kitHistory);
+      const result = calculate({ date, tasks: source[0], orders: source[1], prices, matches, kits, past, kitHistory,
+        pressInPieces: config.pressInPieces, laterKits });
+      if (result.issues.length) {
+        recordIssues(result.issues, logRows, log, date, config, target, io);
+        return { status: 'BLOCKED', code: 'DATA_ISSUES', issues: result.issues };
+      }
+      const currentMonth = day(io.today()).month;
+      const lastClosedDay = new Date((day(io.today()).serial - 25570) * 86400000).toISOString().slice(0, 10);
+      if (config.apply && result.rows.some(row => kitCatalog(kits).has(row.product)) &&
+          date.month !== currentMonth && date.iso !== lastClosedDay) fail('KIT_BACKFILL_REVIEW');
+      if (result.taskRows === 0 && !config.closedDates?.includes(date.iso)) fail('SOURCE_DATE_MISSING');
+      if (!existing && result.rows.length === 0) return { status: 'NO_OUTPUT' };
+      const layout = planRows(result.rows, grid, existing, owner, date, io.hash);
+      const requests = customerUpdates(customers, result.rows, helper);
+      const sheetId = existing ? existing.sheetId : io.newSheetId(meta.sheets);
+      for (const row of layout) validateFormulas(row, grid, base);
+      for (const [number, column] of [[25, 4], [25, 7], [42, 4], [42, 7], [44, 5]]) {
+        if (!formula(cell(base, number, column)) || cell(grid, number, column) !== cell(base, number, column)) fail('REPORT_FORMULA', number + ':' + column);
+      }
+      if (!existing) {
+        if (compact(base).slice(1).some(value => !blank(value))) fail('TEMPLATE_HAS_INPUTS');
+        const previous = dateSheets.filter(sheet => sheet.title < date.tab).sort((a, b) => b.index - a.index)[0];
+        const next = dateSheets.filter(sheet => sheet.title > date.tab).sort((a, b) => a.index - b.index)[0];
+        const index = previous ? previous.index + 1 : (next?.index ?? template.index + 1);
+        if (next && index > next.index) fail('REPORT_MONTH_LAYOUT');
+        requests.unshift({ duplicateSheet: { sourceSheetId: template.sheetId, newSheetId: sheetId, newSheetName: date.tab, insertSheetIndex: index } });
+      }
+      if (cell(grid, 2, 4) !== date.serial) requests.push(update(sheetId, 2, 4, [date.serial]));
+      const expected = new Map(layout.map(row => [row.number, [sheetsId(row.order), row.product, row.quantity]]));
+      const after = [date.serial, slots.map(number => expected.get(number) || ['', '', ''])];
+      for (const number of slots) {
+        for (const [index, column] of inputColumns.entries()) {
+          const value = after[1][slots.indexOf(number)][index];
+          if (cell(grid, number, column) !== value) requests.push(update(sheetId, number, column, [value]));
+        }
+      }
+      const digest = io.hash(after);
+      if (!existing) {
+        requests.push({ createDeveloperMetadata: { developerMetadata: {
+          metadataKey, metadataValue: digest, location: { sheetId }, visibility: 'DOCUMENT'
+        } } });
+      } else if (owner && owner.metadataValue !== digest) {
+        requests.push({ updateDeveloperMetadata: {
+          dataFilters: [{ developerMetadataLookup: { metadataId: owner.metadataId } }],
+          developerMetadata: { metadataValue: digest }, fields: 'metadataValue'
+        } });
+      }
+
+      if (requests.length) {
+        if (!config.apply) return summarize('PREVIEW', result, { writes: requests.length });
+        const [fresh, customerSnapshot] = io.read(target, [
+          sheetRange(existing?.title || template.title, 'A1:M44'), sheetRange(helperName, 'A1:B1500')
+        ], 'FORMULA');
+        if (io.hash(fresh) !== io.hash(grid) || io.hash(customerSnapshot) !== io.hash(customers)) fail('TARGET_CHANGED');
+        io.log('WRITE_REQUESTED', { date: date.iso, target, requests: requests.length });
+        io.write(target, requests);
+      }
+      for (let check = 1; check <= 3; check++) {
+        const [written] = io.read(target, [sheetRange(date.tab, 'A1:M44')]);
+        try {
+          verify(written, after, layout, io.hash);
+          break;
+        } catch (error) {
+          if (error.code !== 'VERIFY_FAILED' || check === 3) throw error;
+          io.log('VERIFY_RECHECK', { date: date.iso, check });
+          io.pause(check * 500);
+        }
+      }
+      return summarize('VERIFIED', result, { sheetId, changed: requests.length > 0 });
+    } catch (error) {
+      if (!error.code || error.retryable) throw error;
+      recordIssues([{ code: error.code, detail: error.message }], logRows, log, date, config, target, io);
+      return { status: 'BLOCKED', code: error.code, detail: error.message };
+    }
+  }
+
+  function readKitHistory(grids, sheets, catalog, date, history) {
+    const past = [];
+    const laterKits = new Set();
+    grids.forEach((grid, index) => {
+      const seen = new Set();
+      for (const [orderCell, , productCell, quantity] of grid) {
+        const order = clean(orderCell);
+        const product = clean(productCell);
+        if (!Object.prototype.hasOwnProperty.call(history, order) || !catalog.has(product)) continue;
+        const pair = key(order, product);
+        if (!Number.isSafeInteger(quantity) || quantity <= 0 || seen.has(pair)) fail('KIT_HISTORY', sheets[index].title);
+        seen.add(pair);
+        if (sheets[index].title > date.tab) laterKits.add(order);
+        else past.push({ order, product, quantity });
+      }
+    });
+    return { past, laterKits };
+  }
+
+  function planRows(rows, grid, existing, owner, date, hash) {
+    if (existing && cell(grid, 2, 4) !== date.serial) fail('REPORT_DATE_CONFLICT');
+    if (owner && owner.metadataValue !== hash(snapshot(grid))) fail('REPORT_MANUAL_EDIT');
+    const remaining = new Map(rows.map(row => [key(row.order, row.product), row]));
+    const used = new Set();
+    const layout = [];
+    for (const [section, numbers] of sections.entries()) {
+      for (const number of numbers) {
+        const [order, product, quantity] = inputColumns.map(column => cell(grid, number, column));
+        if ([order, product, quantity].every(blank)) continue;
+        if (!existing || [order, product, quantity].some(value => blank(value) || formula(value))) fail('REPORT_INPUT_CONFLICT', String(number));
+        const pair = key(order, product);
+        const row = remaining.get(pair);
+        if (!row || row.section !== section) {
+          if (!owner) fail('REPORT_LEGACY_CONFLICT', String(number));
+          continue;
+        }
+        if (!owner && (row.quantity !== quantity || order !== sheetsId(row.order) || product !== row.product)) {
+          fail('REPORT_LEGACY_CONFLICT', String(number));
+        }
+        layout.push({ ...row, number });
+        remaining.delete(pair);
+        used.add(number);
+      }
+    }
+    for (const row of remaining.values()) {
+      const number = sections[row.section].find(candidate => !used.has(candidate));
+      if (number === undefined) fail('REPORT_CAPACITY');
+      layout.push({ ...row, number });
+      used.add(number);
+    }
+    return layout;
+  }
+
+  const formula = value => typeof value === 'string' && value.startsWith('=');
+
+  function validateFormulas(row, grid, base) {
+    if (checkedColumns.some(column => !formula(cell(base, row.number, column)) ||
+        cell(grid, row.number, column) !== cell(base, row.number, column))) fail('REPORT_FORMULA', String(row.number));
+  }
+
+  function customerUpdates(customers, rows, helper) {
+    headers(customers[0], { 0: 'Номер замовлення (ГКД)', 1: 'Клієнт із ГКД' }, helperName);
+    const requests = [];
+    const required = new Map(rows.map(row => [row.order, row.sourceClient]));
+    const byOrder = new Map();
+    customers.slice(1).forEach((row, index) => {
+      const order = clean(row[0]);
+      if (!required.has(order)) return;
+      if (byOrder.has(order) || row[0] !== sheetsId(order) || row[1] !== required.get(order)) fail('CUSTOMER_HELPER_CONFLICT', order);
+      byOrder.set(order, index + 2);
+    });
+    let next = customers.length + 1;
+    for (const [order, client] of required) {
+      if (byOrder.has(order)) continue;
+      if (next > Math.min(1500, helper.gridProperties.rowCount)) fail('CUSTOMER_HELPER_CAPACITY');
+      requests.push(update(helper.sheetId, next++, 0, [sheetsId(order), client]));
+    }
+    return requests;
+  }
+
+  function verify(grid, after, rows, hash) {
+    if (hash(snapshot(grid)) !== hash(after) || grid.some(row => row.some(isError))) fail('VERIFY_FAILED', 'Дані або формули не пройшли повторну перевірку.');
+    const totals = [[0, 0], [0, 0]];
+    for (const row of rows) {
+      const [client, uah, amount, eur, eurAmount] = checkedColumns.map(column => cell(grid, row.number, column));
+      if (clean(client) !== row.client || !equal(uah, row.uah) || !equal(amount, row.quantity * row.uah) ||
+          !equal(eur, row.eur) || !equal(eurAmount, row.quantity * row.eur)) fail('VERIFY_FAILED', 'Рядок ' + row.number);
+      totals[row.section][0] += row.quantity * row.uah;
+      totals[row.section][1] += row.quantity * row.eur;
+    }
+    if (!totals.every(([uah, eur], index) => equal(cell(grid, [25, 42][index], 4), uah) &&
+        equal(cell(grid, [25, 42][index], 7), eur)) || !equal(cell(grid, 44, 5), totals[0][0] + totals[1][0])) {
+      fail('VERIFY_FAILED', 'Суми за розділами або загальна сума відрізняються.');
+    }
+  }
+
+  const equal = (actual, expected) => Math.abs((blank(actual) ? 0 : Number(actual)) - expected) <= 0.000001;
+  const summarize = (status, result, extra) => ({ status, ...extra, positions: result.rows.length, quantity: result.quantity, uah: result.uah });
+
+  function recordIssues(issues, rows, log, date, config, target, io) {
+    io.log('ISSUES', { date: date.iso, issues });
+    if (!config.apply) return;
+    headers(rows[0], Object.fromEntries(logHeader.entries()), 'LOG');
+    const known = new Set(rows.slice(1).map(row => clean(row[11])));
+    const entries = [];
+    for (const issue of issues) {
+      const token = [date.iso, issue.order || '', issue.product || '', issue.code].join('|');
+      if (known.has(token)) continue;
+      known.add(token);
+      const today = day(io.today()).serial;
+      entries.push([date.serial, issue.order || '', issue.product || '', issue.code, issue.detail || '',
+        issue.quantity ?? '', 'Остаточний', 'Відкрито', '', today, today, token,
+        'https://docs.google.com/spreadsheets/d/' + config.sourceId + '/edit']);
+    }
+    if (entries.length) io.write(target, [{ appendCells: {
+      sheetId: log.sheetId, rows: entries.map(values => ({ values: values.map(entered) })), fields: 'userEnteredValue'
+    } }]);
+  }
+
+  function entered(value) {
+    if (blank(value)) return {};
+    return { userEnteredValue: typeof value === 'number' ? { numberValue: value } : { stringValue: value } };
+  }
+
+  function update(sheetId, row, column, values) {
+    return { updateCells: { start: { sheetId, rowIndex: row - 1, columnIndex: column },
+      rows: [{ values: values.map(entered) }], fields: 'userEnteredValue' } };
+  }
+
+  return { run, verify, metadataKey };
+}
