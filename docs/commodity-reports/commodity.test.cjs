@@ -4,10 +4,11 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const context = vm.createContext({});
-for (const file of ['Calculation', 'Report', 'Runtime']) {
+for (const file of ['Calculation', 'Report', 'Month', 'Runtime']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, file + '.gs.txt'), 'utf8'), context);
 }
 const { core, report, attempts } = vm.runInContext('({ core: Commodity, report: commodityReport_(), attempts: commodityAttempts_ })', context);
+const month = vm.runInContext('commodityMonth_()', context);
 const date = core.day('2026-11-30');
 const serial = date.serial;
 const cells = entries => Object.assign([], entries);
@@ -266,4 +267,125 @@ test('the runtime refuses a missing month, alerts once and releases the lock on 
   assert.equal(messages.length, 1);
   assert.match(messages[0][2], /MONTH_MISSING/);
   assert.equal(releases, 2);
+});
+
+function monthFixture() {
+  const newDate = core.day('2026-12-01');
+  const input = {
+    sheets: ['ціни', 'Комплекти', 'Модель базова', templateName, 'LOG', 'AI_КЛІЄНТИ_ЗАМОВЛЕНЬ',
+      'AI_ПОГОДЖЕНІ_ВІДПОВІДНОСТІ', '30.11', 'тест 30.11']
+      .map((title, index) => ({ title, sheetId: index, hidden: index === 5 || index === 6, gridProperties: { rowCount: 1000 } })),
+    history: [['Рішення оператора']],
+    formulas: [['=B5*C5']]
+  };
+  const state = { previous: copy(input), draft: null, writes: [], files: new Map(), copies: 0 };
+  state.files.set(date.title, { id: 'nov', name: date.title });
+  const io = {
+    hash: JSON.stringify,
+    findFile: (_folder, name) => state.files.get(name),
+    metadata: id => ({ sheets: (id === 'nov' ? state.previous : state.draft).sheets }),
+    read: (id, ranges) => ranges.map(range => {
+      const data = id === 'nov' ? state.previous : state.draft;
+      if (range === "'LOG'!A1:M1") return [logHeader];
+      if (range === "'LOG'!A2:M") return data.history;
+      return data.formulas;
+    }),
+    copyFile: (source, _folder, name, appProperties) => {
+      assert.equal(source, 'nov');
+      state.copies++;
+      const file = { id: 'dec', name, appProperties };
+      state.draft = copy(state.previous);
+      state.files.set(name, file);
+      return file;
+    },
+    publishFile: (id, name, appProperties) => {
+      assert.equal(id, 'dec');
+      state.files.delete(name + ' — підготовка Apps Script');
+      state.files.set(name, { id, name, appProperties });
+    },
+    write: (id, requests) => {
+      assert.equal(id, 'dec');
+      state.writes.push(requests);
+      for (const request of requests) {
+        if (request.deleteSheet) state.draft.sheets = state.draft.sheets.filter(sheet => sheet.sheetId !== request.deleteSheet.sheetId);
+        if (request.repeatCell) state.draft.history = [];
+      }
+    }
+  };
+  return { state, io, newDate };
+}
+
+test('new month is copied, cleaned, verified and published once', () => {
+  const { state, io, newDate } = monthFixture();
+  assert.equal(month.prepare(newDate, { ...config, apply: false }, io).status, 'MONTH_PREVIEW');
+  assert.equal(state.copies, 0);
+  assert.equal(month.prepare(newDate, config, io).status, 'MONTH_CREATED');
+  assert.equal(state.draft.sheets.length, 7);
+  assert.equal(state.draft.sheets.filter(sheet => sheet.hidden).length, 2);
+  assert.deepEqual(state.draft.history, []);
+  assert.deepEqual(state.previous.history, [['Рішення оператора']]);
+  assert.equal(state.previous.sheets.length, 9);
+  state.draft.history.push(['Новий запис']);
+  assert.equal(month.prepare(newDate, config, io).status, 'MONTH_EXISTS');
+  assert.equal(state.copies, 1);
+  assert.equal(state.writes.length, 1);
+  assert.equal(state.draft.history.length, 1);
+});
+
+test('an interrupted cleanup resumes the same staging copy', () => {
+  const { state, io, newDate } = monthFixture();
+  const write = io.write;
+  io.write = (...args) => {
+    write(...args);
+    throw Error('503 after write');
+  };
+  assert.equal(attempts(() => month.prepare(newDate, config, io), () => {}, () => {}).status, 'MONTH_CREATED');
+  assert.equal(state.copies, 1);
+  assert.equal(state.writes.length, 1);
+});
+
+test('unapproved monthly files and foreign staging copies fail closed', () => {
+  const { state, io, newDate } = monthFixture();
+  const stagingName = newDate.title + ' — підготовка Apps Script';
+  state.files.set(stagingName, { id: 'foreign', name: stagingName });
+  assert.throws(() => month.prepare(newDate, config, io), { code: 'MONTH_STAGING_CONFLICT' });
+  state.files.set(newDate.title, { id: 'unapproved', name: newDate.title });
+  assert.throws(() => month.prepare(newDate, config, io), { code: 'MONTH_NOT_APPROVED' });
+  assert.equal(state.writes.length, 0);
+});
+
+test('a changed formula in the copy prevents publication', () => {
+  const { state, io, newDate } = monthFixture();
+  const write = io.write;
+  io.write = (...args) => {
+    write(...args);
+    state.draft.formulas = [['=#REF!']];
+  };
+  assert.throws(() => month.prepare(newDate, config, io), { code: 'MONTH_VERIFY_FAILED' });
+  assert.equal(state.files.has(newDate.title), false);
+});
+
+test('a canonical file created by another author during preparation prevents rename', () => {
+  const { state, io, newDate } = monthFixture();
+  const write = io.write;
+  io.write = (...args) => {
+    write(...args);
+    state.files.set(newDate.title, { id: 'other', name: newDate.title });
+  };
+  assert.throws(() => month.prepare(newDate, config, io), { code: 'MONTH_PUBLISH_CONFLICT' });
+  assert.equal(state.files.get(newDate.title).id, 'other');
+});
+
+test('on January 1 the daily runner still tries December after preparation fails', () => {
+  const queries = [];
+  Object.assign(context, {
+    PropertiesService: { getScriptProperties: () => ({
+      getProperty: () => JSON.stringify({ ...config, mode: 'preview' })
+    }) },
+    Utilities: { getUuid: () => 'run', formatDate: () => '2027-01-01' },
+    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
+    Drive: { Files: { list: query => { queries.push(query.q); return { files: [] }; } } }
+  });
+  assert.throws(vm.runInContext('commodityDailyFinal', context), { code: 'MONTH_MISSING' });
+  assert.deepEqual(queries.map(query => query.match(/Товарна продукція (\d\d\.\d\d)/)[1]), ['01.27', '12.26', '12.26']);
 });
