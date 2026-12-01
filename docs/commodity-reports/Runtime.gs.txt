@@ -3,7 +3,7 @@ function commodityDailyFinal() {
   const yesterday = new Date((today.serial - 25570) * 86400000).toISOString().slice(0, 10);
   let preparationError;
   try {
-    commodityExecute_(today.iso, true);
+    commodityExecute_(today.iso, 'prepare');
   } catch (error) {
     preparationError = error;
   }
@@ -13,7 +13,17 @@ function commodityDailyFinal() {
 }
 
 function commodityPrepareCurrentMonth() {
-  return commodityExecute_(commodityToday_(), true);
+  return commodityExecute_(commodityToday_(), 'prepare');
+}
+
+function commodityDailyPreliminary() {
+  commodityPrepareCurrentMonth();
+  return commodityExecute_(commodityToday_(), 'preliminary');
+}
+
+function commodityManualPreliminary() {
+  const date = PropertiesService.getScriptProperties().getProperty('COMMODITY_MANUAL_DATE');
+  return commodityExecute_(date, 'preliminary');
 }
 
 function commodityManualFinal() {
@@ -25,9 +35,9 @@ function commodityToday_() {
   return Utilities.formatDate(new Date(), 'Europe/Kyiv', 'yyyy-MM-dd');
 }
 
-function commodityExecute_(iso, prepare = false) {
+function commodityExecute_(iso, phase = 'final') {
   const runId = Utilities.getUuid();
-  const log = (event, details) => console.log({ message: event, runId, date: iso, ...details });
+  const log = (event, details) => console.log({ message: event, runId, date: iso, phase, ...details });
   const properties = PropertiesService.getScriptProperties();
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(2000)) {
@@ -42,7 +52,13 @@ function commodityExecute_(iso, prepare = false) {
         (config.mode !== 'preview' && config.mode !== 'apply')) Commodity.fail('INVALID_CONFIG');
     config.apply = config.mode === 'apply';
     if (config.apply && !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(config.adminEmail || '')) Commodity.fail('ADMIN_EMAIL_REQUIRED');
-    if (!prepare && date.serial >= Commodity.day(commodityToday_()).serial) Commodity.fail('FINAL_DATE_NOT_CLOSED');
+    const today = Commodity.day(commodityToday_());
+    config.preliminary = phase === 'preliminary';
+    if (phase === 'final' && date.serial >= today.serial) Commodity.fail('FINAL_DATE_NOT_CLOSED');
+    if (config.preliminary && (date.serial > today.serial ||
+        (config.apply && date.iso === today.iso && Number(Utilities.formatDate(new Date(), 'Europe/Kyiv', 'HHmm')) < 1800))) {
+      Commodity.fail('PRELIMINARY_DATE_NOT_READY');
+    }
     const report = commodityReport_();
     const month = commodityMonth_();
     const io = {
@@ -82,7 +98,7 @@ function commodityExecute_(iso, prepare = false) {
       }).valueRanges.map(range => range.values || []),
       write: (id, requests) => Sheets.Spreadsheets.batchUpdate({ requests }, id)
     };
-    const result = commodityAttempts_(() => prepare ? month.prepare(date, config, io) : report.run(date, config, io), log, Utilities.sleep);
+    const result = commodityAttempts_(() => phase === 'prepare' ? month.prepare(date, config, io) : report.run(date, config, io), log, Utilities.sleep);
     log(result.status, { code: result.code, positions: result.positions, quantity: result.quantity,
       uah: result.uah, sheetId: result.sheetId, fileId: result.fileId, changed: result.changed });
     if (result.status === 'BLOCKED') Commodity.fail(result.code, result.detail);
@@ -92,10 +108,11 @@ function commodityExecute_(iso, prepare = false) {
     log('FAILED', { code, detail: String(error.message).slice(0, 400) });
     if (config?.apply && config.adminEmail && code !== 'ADMIN_EMAIL_REQUIRED') {
       try {
-        const alertKey = [iso, code, commodityToday_()].join('|');
+        const alertKey = [iso, phase, code, commodityToday_()].join('|');
         if (properties.getProperty('COMMODITY_LAST_ALERT') !== alertKey) {
-          MailApp.sendEmail(config.adminEmail, 'ГКД: остаточний звіт потребує уваги ' + iso,
-            'Звіт за ' + iso + ' не підтверджено. Код: ' + code + '.\nЗапуск: ' + runId +
+          const label = { prepare: 'підготовка місяця', preliminary: 'попередній звіт', final: 'остаточний звіт' }[phase];
+          MailApp.sendEmail(config.adminEmail, 'ГКД: ' + label + ' потребує уваги ' + iso,
+            'Код: ' + code + '.\nЗапуск: ' + runId +
             '\nПеревірте журнал виконання Apps Script. Для MONTH_MISSING підготуйте файл потрібного місяця та звірте його ID.');
           properties.setProperty('COMMODITY_LAST_ALERT', alertKey);
           log('ADMIN_NOTIFIED', { code });
