@@ -23,7 +23,8 @@ function commodityReport_() {
   function run(date, config, io) {
     const target = io.findMonth(config.folderId, date.title);
     if (!target) fail('MONTH_MISSING', date.title);
-    if (config.apply && (config.reportIds?.[date.month] !== target || target === config.sourceId)) {
+    if (config.apply && (target === config.sourceId ||
+        (config.reportIds?.[date.month] !== target && !io.isPrepared?.(target, date.month)))) {
       fail('MONTH_NOT_APPROVED', date.title);
     }
     const meta = io.metadata(target);
