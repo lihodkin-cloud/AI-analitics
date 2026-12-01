@@ -49,6 +49,20 @@ test('both shifts are aggregated by exact final operation and date', () => {
   assert.equal(result.issues.length, 0);
 });
 
+test('an operation lookup error on a row with no order does not block production', () => {
+  const data = input();
+  const auxiliary = task('Допоміжна робота', '#N/A', 30);
+  auxiliary[6] = '';
+  data.tasks.push(auxiliary);
+  assert.equal(core.calculate(data).quantity, 5);
+  assert.equal(core.calculate(data).issues.length, 0);
+  auxiliary[4] = 'Ш';
+  assert.equal(core.calculate(data).issues[0].code, 'TASK_IDENTITY');
+  auxiliary[4] = '#N/A';
+  auxiliary[6] = 42;
+  assert.equal(core.calculate(data).issues[0].code, 'TASK_IDENTITY');
+});
+
 test('preliminary uses only first shift for the report date and preserves older kit facts', () => {
   const data = kitInput();
   data.tasks.push(task('A', 'Ш', 4, 2, serial - 1));
