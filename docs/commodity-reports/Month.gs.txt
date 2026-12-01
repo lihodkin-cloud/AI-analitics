@@ -1,0 +1,76 @@
+function commodityMonth_() {
+  const { day, fail, headers } = Commodity;
+  const visible = ['ціни', 'Комплекти', 'Модель базова', 'шаблон аркуша звіту', 'LOG'];
+  const hidden = ['AI_КЛІЄНТИ_ЗАМОВЛЕНЬ', 'AI_ПОГОДЖЕНІ_ВІДПОВІДНОСТІ'];
+  const required = [...visible, ...hidden];
+  const logColumns = ['Дата звіту', '№ замовлення', 'Виріб (ГКД)', 'Тип невідповідності', 'Опис і пропозиція',
+    'К-сть, шт.', 'Етап', 'Статус', 'Коментар оператора', 'Виявлено', 'Остання перевірка', 'Ключ', 'Джерело'];
+  const range = name => "'" + name + "'" + (name === 'LOG' ? '!A1:M1' : '');
+  const stageName = title => title + ' — підготовка Apps Script';
+
+  function ready(file, month) {
+    return file.appProperties?.gkdMonth === month && file.appProperties?.gkdState === 'ready';
+  }
+
+  function approved(file, month, config) {
+    return file.id !== config.sourceId && (config.reportIds?.[month] === file.id || ready(file, month));
+  }
+
+  function prepare(date, config, io) {
+    const existing = io.findFile(config.folderId, date.title);
+    if (existing) {
+      if (config.apply && !approved(existing, date.month, config)) fail('MONTH_NOT_APPROVED', date.title);
+      return { status: 'MONTH_EXISTS', fileId: existing.id };
+    }
+    const previous = day(new Date((day(date.month + '-01').serial - 25570) * 86400000).toISOString().slice(0, 10));
+    const source = io.findFile(config.folderId, previous.title);
+    if (!source) fail('MONTH_TEMPLATE_MISSING', previous.title);
+    if (source.id === config.sourceId || (config.apply && !approved(source, previous.month, config))) {
+      fail('MONTH_TEMPLATE_NOT_APPROVED', previous.title);
+    }
+    const baseline = inspect(source.id, io);
+    if (!config.apply) return { status: 'MONTH_PREVIEW', previous: previous.title, name: date.title };
+
+    const temporary = stageName(date.title);
+    const marker = { gkdMonth: date.month, gkdState: 'staging', gkdSource: source.id };
+    const staging = io.findFile(config.folderId, temporary) || io.copyFile(source.id, config.folderId, temporary, marker);
+    if (staging.id === source.id || staging.id === config.sourceId || staging.name !== temporary ||
+        Object.entries(marker).some(([name, value]) => staging.appProperties?.[name] !== value)) {
+      fail('MONTH_STAGING_CONFLICT', temporary);
+    }
+    const draft = inspect(staging.id, io);
+    if (io.hash(draft.content) !== io.hash(baseline.content)) fail('MONTH_TEMPLATE_CHANGED');
+    const requests = draft.extra.map(sheet => ({ deleteSheet: { sheetId: sheet.sheetId } }));
+    const [logEntries] = io.read(staging.id, ["'LOG'!A2:M"], 'FORMULA');
+    if (logEntries.length) requests.push({ repeatCell: {
+      range: { sheetId: draft.log.sheetId, startRowIndex: 1, endRowIndex: draft.log.gridProperties.rowCount,
+        startColumnIndex: 0, endColumnIndex: logColumns.length },
+      cell: {}, fields: 'userEnteredValue,note'
+    } });
+    if (requests.length) io.write(staging.id, requests);
+    const verified = inspect(staging.id, io);
+    const [remainingLog] = io.read(staging.id, ["'LOG'!A2:M"], 'FORMULA');
+    if (verified.extra.length || remainingLog.length || io.hash(verified.content) !== io.hash(baseline.content)) {
+      fail('MONTH_VERIFY_FAILED', temporary);
+    }
+    if (io.findFile(config.folderId, date.title)) fail('MONTH_PUBLISH_CONFLICT', date.title);
+    io.publishFile(staging.id, date.title, { ...marker, gkdState: 'ready' });
+    const published = io.findFile(config.folderId, date.title);
+    if (!published || published.id !== staging.id || !ready(published, date.month)) fail('MONTH_PUBLISH_UNVERIFIED', date.title);
+    return { status: 'MONTH_CREATED', fileId: published.id };
+  }
+
+  function inspect(id, io) {
+    const { sheets } = io.metadata(id);
+    const requiredSheets = required.map(title => sheets.find(sheet => sheet.title === title));
+    if (requiredSheets.some((sheet, index) => !sheet || Boolean(sheet.hidden) !== (index >= visible.length))) {
+      fail('MONTH_TEMPLATE_SCHEMA');
+    }
+    const content = io.read(id, required.map(range), 'FORMULA');
+    const logIndex = visible.indexOf('LOG');
+    headers(content[logIndex][0], Object.fromEntries(logColumns.entries()), 'LOG');
+    return { content, log: requiredSheets[logIndex], extra: sheets.filter(sheet => !required.includes(sheet.title)) };
+  }
+
+  return { prepare, ready };
+}
