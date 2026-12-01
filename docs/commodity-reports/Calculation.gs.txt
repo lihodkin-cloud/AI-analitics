@@ -2,7 +2,7 @@ const Commodity = (() => {
   const clean = value => String(value ?? '').trim();
   const fold = value => clean(value).toLowerCase();
   const key = (order, product) => JSON.stringify([clean(order), clean(product)]);
-  const isError = value => /^#(?:N\/A|REF!|DIV\/0!|VALUE!|NAME\?|NUM!|NULL!|ERROR!)/.test(clean(value));
+  const isError = value => /^#(?:N\/A|REF!|DIV\/0!|VALUE!|NAME\?|NUM!|NULL!|ERROR!)/i.test(clean(value));
   const mark = value => fold(value) === 'к';
   const blank = value => clean(value) === '';
   const integer = value => Number.isSafeInteger(value) && value >= 0;
@@ -66,7 +66,7 @@ const Commodity = (() => {
       const order = clean(row[6]);
       const product = clean(row[8]);
       const operation = fold(row[4]);
-      if (!order && !operation) continue;
+      if (!order && (!operation || isError(operation))) continue;
       const pair = key(order, product);
       const candidates = items.get(pair) || [];
       const isKit = candidates.some(item => mark(item[2]));
