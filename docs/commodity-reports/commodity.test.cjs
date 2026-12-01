@@ -49,6 +49,17 @@ test('both shifts are aggregated by exact final operation and date', () => {
   assert.equal(result.issues.length, 0);
 });
 
+test('preliminary uses only first shift for the report date and preserves older kit facts', () => {
+  const data = kitInput();
+  data.tasks.push(task('A', 'Ш', 4, 2, serial - 1));
+  data.preliminary = true;
+  assert.equal(core.calculate(data).quantity, 3);
+  data.tasks.push(task('B', 'Ш', 2, 1));
+  const result = core.calculate(data);
+  assert.equal(result.rows.find(row => row.product === 'Комплект').quantity, 2);
+  assert.equal(result.quantity, 5);
+});
+
 test('skip only explicit вд and block unconfirmed press units', () => {
   const data = input();
   data.orders[2][28] = '';
@@ -219,6 +230,41 @@ test('only a module-owned snapshot may be replaced after a recomputation', () =>
   assert.equal(report.run(date, config, io).code, 'REPORT_MANUAL_EDIT');
   assert.equal(state.dated[31][4], 99);
   assert.equal(state.calls.at(-1)[0].appendCells.sheetId, 4);
+});
+
+test('final promotes a preliminary sheet and a late preliminary run leaves it intact', () => {
+  const { state, io } = fake();
+  assert.equal(report.run(date, { ...config, preliminary: true }, io).quantity, 3);
+  assert.match(state.marker.metadataValue, /^preliminary:/);
+  assert.equal(report.run(date, config, io).quantity, 5);
+  assert.equal(state.dated[31][4], 5);
+  assert.equal(state.calls.length, 2);
+  assert.equal(report.run(date, { ...config, preliminary: true }, io).status, 'FINAL_ALREADY_PRESENT');
+  assert.equal(state.calls.length, 2);
+});
+
+test('final adopts a manually restored sheet only if it exactly verifies as first shift', () => {
+  const { state, io } = fake();
+  report.run(date, { ...config, preliminary: true }, io);
+  state.marker = null;
+  assert.equal(report.run(date, config, io).quantity, 5);
+  assert.equal(state.calls.at(-1).some(request => request.duplicateSheet), false);
+  assert.equal(state.calls.at(-1).some(request => request.createDeveloperMetadata), true);
+
+  const edited = fake();
+  report.run(date, { ...config, preliminary: true }, edited.io);
+  edited.state.marker = null;
+  edited.state.dated[31][4] = 4;
+  assert.equal(report.run(date, config, edited.io).status, 'BLOCKED');
+  assert.equal(edited.state.dated[31][4], 4);
+});
+
+test('preliminary refuses to alter an existing external report containing both shifts', () => {
+  const { state, io } = fake();
+  report.run(date, config, io);
+  state.marker = null;
+  assert.equal(report.run(date, { ...config, preliminary: true }, io).code, 'REPORT_LEGACY_CONFLICT');
+  assert.equal(state.dated[31][4], 5);
 });
 
 test('verification errors block success and append one incident without touching operator fields', () => {
