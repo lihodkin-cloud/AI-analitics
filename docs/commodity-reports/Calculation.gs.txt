@@ -1,0 +1,211 @@
+const Commodity = (() => {
+  const clean = value => String(value ?? '').trim();
+  const fold = value => clean(value).toLowerCase();
+  const key = (order, product) => JSON.stringify([clean(order), clean(product)]);
+  const isError = value => /^#(?:N\/A|REF!|DIV\/0!|VALUE!|NAME\?|NUM!|NULL!|ERROR!)/.test(clean(value));
+  const mark = value => fold(value) === 'к';
+  const blank = value => clean(value) === '';
+  const integer = value => Number.isSafeInteger(value) && value >= 0;
+  const append = (map, name, value) => map.set(name, [...(map.get(name) || []), value]);
+  const isOleksenko = value => fold(value).includes('олексенко');
+  const veneto = value => /^(sortilemn sa|дніпровуд, (?:прат|пат)|група венето, тов)$/i.test(clean(value));
+
+  function day(iso) {
+    if (typeof iso !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) fail('INVALID_DATE');
+    const date = new Date(iso + 'T00:00:00Z');
+    if (!Number.isFinite(date.valueOf()) || date.toISOString().slice(0, 10) !== iso) fail('INVALID_DATE');
+    return {
+      iso, serial: date.valueOf() / 86400000 + 25569, month: iso.slice(0, 7),
+      tab: iso.slice(8) + '.' + iso.slice(5, 7),
+      title: 'Товарна продукція ' + iso.slice(5, 7) + '.' + iso.slice(2, 4)
+    };
+  }
+
+  function fail(code, detail = '') {
+    throw Object.assign(new Error(detail || code), { code });
+  }
+
+  function headers(row, columns, name) {
+    if (Object.entries(columns).some(([index, label]) => clean(row?.[index]) !== label)) fail('SCHEMA_CHANGED', name);
+  }
+
+  function calculate(input) {
+    const { date, tasks, orders, prices, matches, kits, past, kitHistory = {}, pressInPieces = [] } = input;
+    const issues = [];
+    const reportIssue = (code, order, product, detail, quantity = '') =>
+      issues.push({ code, order, product, detail, quantity });
+    headers(tasks[0], { 1: 'дата', 2: 'зміна', 4: 'операція', 6: '№ замовлення', 8: 'виріб', 15: 'факт' }, 'Завдання');
+    headers(orders[0], { 0: '№', 2: 'клієнт', 3: 'деталь', 4: 'к-ть', 11: 'оп.', 21: 'оп.', 28: 'оп.' }, 'Замовлення');
+    headers(prices[1], { 0: 'Клієнт', 1: 'Продукція', 2: 'Ціна, грн', 3: 'Ціна, Євро' }, 'ціни');
+    headers(matches[0], { 0: '№ замовлення', 1: 'Назва виробу', 2: 'Клієнт для звіту/прайсу', 3: 'Клієнт у «Замовлення»' }, 'AI_ПОГОДЖЕНІ_ВІДПОВІДНОСТІ');
+    const clients = new Map();
+    const items = new Map();
+    const marked = new Map();
+    for (const row of orders.slice(1)) {
+      const order = clean(row[0]);
+      const product = clean(row[3]);
+      if (!order) continue;
+      if (!product) {
+        if (!blank(row[2]) && !mark(row[2]) && !isError(row[2])) append(clients, order, clean(row[2]));
+        continue;
+      }
+      append(items, key(order, product), row);
+      if (mark(row[2])) append(marked, order, product);
+    }
+    const today = new Map();
+    const kitFacts = new Map();
+    const activeKits = new Set();
+    const pressApprovals = new Set(pressInPieces.map(pair => key(...pair)));
+    let taskRows = 0;
+    for (const row of tasks.slice(1)) {
+      const serial = row[1];
+      if (!Number.isInteger(serial) || serial > date.serial) continue;
+      const current = serial === date.serial;
+      if (current) taskRows++;
+      const order = clean(row[6]);
+      const product = clean(row[8]);
+      const operation = fold(row[4]);
+      if (!order && !operation) continue;
+      const pair = key(order, product);
+      const candidates = items.get(pair) || [];
+      const isKit = candidates.some(item => mark(item[2]));
+      if (!current && !isKit) continue;
+      const fact = row[15];
+      if (blank(fact) || fact === 0) continue;
+      const destination = current ? reportIssue : (code, ...args) => append(kitFacts, order, { error: [code, ...args] });
+      if (![1, 2, '1', '2'].includes(row[2]) || !order || !product || !operation || isError(operation)) {
+        destination('TASK_IDENTITY', order, product, 'Перевірити зміну, замовлення, виріб і операцію.');
+        continue;
+      }
+      if (candidates.length !== 1) {
+        destination('ORDER_ITEM', order, product, 'Потрібен один точний рядок у «Замовлення».');
+        continue;
+      }
+      const item = candidates[0];
+      const terminal = [28, 21, 11].find(column => fold(item[column]) !== 'вд');
+      if (terminal === undefined || blank(item[terminal]) || isError(item[terminal])) {
+        destination('FINAL_OPERATION', order, product, 'Перевірити AC/V/L у «Замовлення».');
+        continue;
+      }
+      if (operation !== fold(item[terminal])) continue;
+      if (!integer(fact) || fact === 0) {
+        destination('INVALID_FACT', order, product, 'Факт P завершальної операції має бути цілим числом виробів.');
+        continue;
+      }
+      if (terminal === 11 && !pressApprovals.has(pair)) {
+        destination('PRESS_UNITS_UNCONFIRMED', order, product, 'Підтвердити, що P у штуках виробів.');
+        continue;
+      }
+      if (isKit) {
+        append(kitFacts, order, { product, fact });
+        if (current) activeKits.add(order);
+      } else {
+        const entry = today.get(pair) || { order, product, quantity: 0 };
+        entry.quantity += fact;
+        today.set(pair, entry);
+      }
+    }
+
+    if (activeKits.size) {
+      const catalog = kitCatalog(kits);
+      for (const order of [...activeKits].sort()) {
+        const products = new Set(marked.get(order));
+        const possible = [...catalog].filter(([, parts]) => [...parts.keys()].some(part => products.has(part)));
+        const coverage = possible.flatMap(([, parts]) => [...parts.keys()]);
+        if (coverage.length !== products.size || new Set(coverage).size !== coverage.length ||
+            coverage.some(part => !products.has(part)) || catalog.has('')) {
+          reportIssue('KIT_ALLOCATION', order, '', 'Неповна специфікація, маркування або спільні складові. Потрібне підтвердження розподілу.');
+          continue;
+        }
+        const opening = kitHistory[order];
+        if (!opening || opening.month !== date.month || !opening.booked) {
+          reportIssue('KIT_HISTORY', order, '', 'Потрібна звірка повної історії фактів і кількості комплектів, облікованих до початку місяця.');
+          continue;
+        }
+        const totals = new Map();
+        for (const entry of kitFacts.get(order) || []) {
+          if (entry.error) reportIssue(...entry.error);
+          else totals.set(entry.product, (totals.get(entry.product) || 0) + entry.fact);
+        }
+        for (const [name, parts] of possible) {
+          const prior = past.filter(entry => entry.order === order && entry.product === name);
+          const beforeMonth = opening.booked[name];
+          const ready = Math.min(...[...parts].map(([part, units]) => Math.floor((totals.get(part) || 0) / units)));
+          const booked = beforeMonth + prior.reduce((sum, entry) => sum + entry.quantity, 0);
+          if (!integer(beforeMonth) || !integer(booked) || booked > ready || input.laterKits?.has(order)) {
+            reportIssue('KIT_HISTORY', order, name, 'Звірити попередній облік і пізніші звіти.');
+            continue;
+          }
+          if (ready > booked) {
+            const pair = key(order, name);
+            if (today.has(pair)) reportIssue('KIT_OUTPUT_CONFLICT', order, name, 'Назва комплекту вже належить окремому випуску.');
+            else today.set(pair, { order, product: name, quantity: ready - booked });
+          }
+        }
+      }
+    }
+
+    const priceIndex = new Map();
+    const approvals = new Map();
+    prices.slice(2, 1002).forEach(row => {
+      if (!blank(row[1])) append(priceIndex, clean(row[1]), row);
+    });
+    matches.slice(1, 250).forEach(row => {
+      if (!blank(row[0]) && !blank(row[1])) append(approvals, key(row[0], row[1]), row);
+    });
+    const rows = [];
+    for (const [pair, entry] of [...today].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) {
+      const { order, product, quantity } = entry;
+      const sourceClients = [...new Set(clients.get(order) || [])];
+      const approved = approvals.get(pair) || [];
+      if (sourceClients.length !== 1 || approved.length > 1 || !integer(quantity)) {
+        reportIssue('CUSTOMER_OR_QUANTITY', order, product, 'Перевірити заголовок замовлення, погоджену пару і кількість.', quantity);
+        continue;
+      }
+      const sourceClient = sourceClients[0];
+      const candidates = priceIndex.get(product) || [];
+      if (approved.length && (fold(approved[0][3]) !== fold(sourceClient) || blank(approved[0][2]) || isError(approved[0][2]))) {
+        reportIssue('STALE_APPROVAL', order, product, 'Погоджена пара не відповідає поточному клієнту.', quantity);
+        continue;
+      }
+      const group = !approved.length && isOleksenko(sourceClient);
+      let client = approved.length ? clean(approved[0][2]) : sourceClient;
+      const exact = candidates.filter(row => group ? isOleksenko(row[0]) : fold(row[0]) === fold(client));
+      const chosen = exact.length || group ? exact : candidates.filter(row => blank(row[0]));
+      const [price] = chosen;
+      const coherentGroup = group && price && chosen.every(row => row[2] === price[2] && (row[3] || 0) === (price[3] || 0));
+      if ((!price || (chosen.length > 1 && !coherentGroup)) || typeof price[2] !== 'number' ||
+          !Number.isFinite(price[2]) || price[2] <= 0 || (!blank(price[3]) && (typeof price[3] !== 'number' || price[3] < 0))) {
+        reportIssue('PRICE_LOOKUP', order, product, 'Перевірити точну назву, клієнта та ціну в «ціни».', quantity);
+        continue;
+      }
+      if (group) client = clean(price[0]);
+      rows.push({ ...entry, product: clean(price[1]), quantity, client, sourceClient,
+        section: veneto(client) ? 1 : 0, uah: price[2], eur: price[3] || 0 });
+    }
+    return { rows, issues, taskRows, quantity: rows.reduce((sum, row) => sum + row.quantity, 0),
+      uah: rows.reduce((sum, row) => sum + row.quantity * row.uah, 0) };
+  }
+
+  function kitCatalog(rows) {
+    const catalog = new Map();
+    let parts;
+    for (const [name, product, units] of rows.slice(1)) {
+      if (!blank(name)) {
+        const title = clean(name);
+        if (catalog.has(title) || !blank(product) || !blank(units)) catalog.set('', new Map());
+        parts = new Map();
+        catalog.set(title, parts);
+      } else if (!blank(product) || !blank(units)) {
+        if (!parts || blank(product) || !integer(units) || units === 0 || parts.has(clean(product))) {
+          catalog.set('', new Map());
+        } else {
+          parts.set(clean(product), units);
+        }
+      }
+    }
+    return catalog;
+  }
+
+  return { blank, calculate, clean, day, fail, headers, isError, key, kitCatalog };
+})();
