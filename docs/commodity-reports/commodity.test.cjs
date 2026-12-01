@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const context = vm.createContext({});
-for (const file of ['Calculation', 'Report', 'Month', 'Runtime']) {
+for (const file of ['Calculation', 'Report', 'Month', 'Runtime', 'Schedule']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, file + '.gs.txt'), 'utf8'), context);
 }
 const { core, report, attempts } = vm.runInContext('({ core: Commodity, report: commodityReport_(), attempts: commodityAttempts_ })', context);
@@ -448,4 +448,43 @@ test('on January 1 the daily runner still tries December after preparation fails
   });
   assert.throws(vm.runInContext('commodityDailyFinal', context), { code: 'MONTH_MISSING' });
   assert.deepEqual(queries.map(query => query.match(/Товарна продукція (\d\d\.\d\d)/)[1]), ['01.27', '12.26', '12.26']);
+});
+
+test('scheduled window starts at the agreed Kyiv times', () => {
+  const phase = vm.runInContext('commoditySchedulePhase_', context);
+  assert.equal(phase(829), null);
+  assert.equal(phase(830), 'final');
+  assert.equal(phase(1759), 'final');
+  assert.equal(phase(1800), 'preliminary');
+  assert.equal(phase(2359), 'preliminary');
+  assert.equal(phase(0), null);
+});
+
+test('schedule stays off before cutover and repeats only until a run is verified', () => {
+  const settings = new Map();
+  let day = '2026-12-01';
+  let executions = 0;
+  Object.assign(context, {
+    PropertiesService: { getScriptProperties: () => ({
+      getProperty: key => settings.get(key), setProperty: (key, value) => settings.set(key, value)
+    }) },
+    Utilities: { formatDate: (_date, _zone, format) => format === 'HHmm' ? '1800' : day },
+    LockService: { getUserLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
+    commodityDailyPreliminary: () => {
+      executions++;
+      if (executions === 1) throw Error('interrupted');
+      return { status: 'VERIFIED' };
+    }
+  });
+  const scheduled = vm.runInContext('commodityScheduledTick', context);
+  scheduled();
+  assert.equal(executions, 0);
+  settings.set('COMMODITY_CUTOVER_ARMED', 'true');
+  assert.throws(scheduled, /interrupted/);
+  assert.equal(scheduled().status, 'VERIFIED');
+  scheduled();
+  assert.equal(executions, 2);
+  day = '2026-12-02';
+  assert.equal(scheduled().status, 'VERIFIED');
+  assert.equal(executions, 3);
 });
