@@ -1,0 +1,124 @@
+function commodityDailyFinal() {
+  const today = Commodity.day(commodityToday_());
+  const yesterday = new Date((today.serial - 25570) * 86400000).toISOString().slice(0, 10);
+  return commodityExecute_(yesterday);
+}
+
+function commodityManualFinal() {
+  const date = PropertiesService.getScriptProperties().getProperty('COMMODITY_MANUAL_DATE');
+  return commodityExecute_(date);
+}
+
+function commodityToday_() {
+  return Utilities.formatDate(new Date(), 'Europe/Kyiv', 'yyyy-MM-dd');
+}
+
+function commodityExecute_(iso) {
+  const runId = Utilities.getUuid();
+  const log = (event, details) => console.log({ message: event, runId, date: iso, ...details });
+  const properties = PropertiesService.getScriptProperties();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(2000)) {
+    log('LOCK_BUSY', {});
+    Commodity.fail('LOCK_BUSY');
+  }
+  let config;
+  try {
+    const date = Commodity.day(iso);
+    config = JSON.parse(properties.getProperty('COMMODITY_CONFIG') || '{}');
+    if (!/^[\w-]+$/.test(config.sourceId || '') || !/^[\w-]+$/.test(config.folderId || '') ||
+        (config.mode !== 'preview' && config.mode !== 'apply')) Commodity.fail('INVALID_CONFIG');
+    config.apply = config.mode === 'apply';
+    if (config.apply && !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(config.adminEmail || '')) Commodity.fail('ADMIN_EMAIL_REQUIRED');
+    if (date.serial >= Commodity.day(commodityToday_()).serial) Commodity.fail('FINAL_DATE_NOT_CLOSED');
+    const report = commodityReport_();
+    const io = {
+      log,
+      pause: Utilities.sleep,
+      today: commodityToday_,
+      findMonth: commodityFindMonth_,
+      hash: value => Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,
+        JSON.stringify(value), Utilities.Charset.UTF_8)),
+      newSheetId: sheets => {
+        const occupied = new Set(sheets.map(sheet => sheet.sheetId));
+        let candidate = 1;
+        while (occupied.has(candidate)) candidate++;
+        return candidate;
+      },
+      metadata: id => {
+        const response = Sheets.Spreadsheets.get(id, {
+          fields: 'sheets(properties(sheetId,title,index,gridProperties(rowCount)),developerMetadata(metadataId,metadataKey,metadataValue,location))'
+        });
+        const sheets = response.sheets || [];
+        return {
+          sheets: sheets.map(sheet => sheet.properties),
+          markers: sheets.flatMap(sheet => sheet.developerMetadata || [])
+            .filter(marker => marker.metadataKey === report.metadataKey)
+        };
+      },
+      read: (id, ranges, mode = 'UNFORMATTED_VALUE') => Sheets.Spreadsheets.Values.batchGet(id, {
+        ranges, valueRenderOption: mode, dateTimeRenderOption: 'SERIAL_NUMBER'
+      }).valueRanges.map(range => range.values || []),
+      write: (id, requests) => Sheets.Spreadsheets.batchUpdate({ requests }, id)
+    };
+    const result = commodityAttempts_(() => report.run(date, config, io), log, Utilities.sleep);
+    log(result.status, { code: result.code, positions: result.positions, quantity: result.quantity,
+      uah: result.uah, sheetId: result.sheetId, changed: result.changed });
+    if (result.status === 'BLOCKED') Commodity.fail(result.code, result.detail);
+    return result;
+  } catch (error) {
+    const code = error.code || 'SERVICE_ERROR';
+    log('FAILED', { code, detail: String(error.message).slice(0, 400) });
+    if (config?.apply && config.adminEmail && code !== 'ADMIN_EMAIL_REQUIRED') {
+      try {
+        const alertKey = [iso, code, commodityToday_()].join('|');
+        if (properties.getProperty('COMMODITY_LAST_ALERT') !== alertKey) {
+          MailApp.sendEmail(config.adminEmail, 'ГКД: остаточний звіт потребує уваги ' + iso,
+            'Звіт за ' + iso + ' не підтверджено. Код: ' + code + '.\nЗапуск: ' + runId +
+            '\nПеревірте журнал виконання Apps Script. Для MONTH_MISSING підготуйте файл потрібного місяця та звірте його ID.');
+          properties.setProperty('COMMODITY_LAST_ALERT', alertKey);
+          log('ADMIN_NOTIFIED', { code });
+        }
+      } catch (mailError) {
+        log('ADMIN_NOTIFICATION_FAILED', { code, detail: String(mailError.message).slice(0, 200) });
+      }
+    }
+    throw error;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function commodityAttempts_(action, log, sleep) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    log('ATTEMPT', { attempt });
+    try {
+      return action();
+    } catch (error) {
+      const transient = error.retryable || (!error.code &&
+        /(?:\b(?:429|500|502|503|504)\b|rate limit|backend error|internal error|service unavailable|timed? out|too many times in a short time)/i.test(String(error.message)));
+      if (!transient || attempt === 3) throw error;
+      log('RETRY', { attempt, detail: String(error.message).slice(0, 200) });
+      sleep(attempt * 1000);
+    }
+  }
+}
+
+function commodityFindMonth_(folder, title) {
+  const ids = [];
+  let pageToken;
+  do {
+    const page = Drive.Files.list({
+      q: "'" + folder + "' in parents and name = '" + title + "' and trashed = false and mimeType = 'application/vnd.google-apps.spreadsheet'",
+      fields: 'incompleteSearch,nextPageToken,files(id)',
+      includeItemsFromAllDrives: true,
+      supportsAllDrives: true,
+      pageToken
+    });
+    if (page.incompleteSearch) Commodity.fail('MONTH_SEARCH_INCOMPLETE', title);
+    for (const file of page.files || []) ids.push(file.id);
+    if (ids.length > 1) Commodity.fail('MONTH_AMBIGUOUS', title);
+    pageToken = page.nextPageToken;
+  } while (pageToken);
+  return ids[0];
+}
